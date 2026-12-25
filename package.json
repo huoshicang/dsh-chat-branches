@@ -40,13 +40,13 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/liwuge/dsh-chat-branches.git"
+    "url": "git+https://github.com/huoshicang/dsh-chat-branches.git"
   },
-  "homepage": "https://github.com/liwuge/dsh-chat-branches#readme",
+  "homepage": "https://github.com/huoshicang/dsh-chat-branches#readme",
   "bugs": {
-    "url": "https://github.com/liwuge/dsh-chat-branches/issues"
+    "url": "https://github.com/huoshicang/dsh-chat-branches/issues"
   },
-  "author": "liwuge",
+  "author": "huoshicang",
   "keywords": [
     "deepseek-harness",
     "dsh-plugin",

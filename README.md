@@ -9,7 +9,7 @@
 需要 DeepSeek Harness `^0.3.0-rc.5`。尚未发布到 npm；可使用 GitHub 源码安装：
 
 ```sh
-dsh plugin --profile web add github:liwuge/dsh-chat-branches
+dsh plugin --profile web add github:huoshicang/dsh-chat-branches
 ```
 
 也可以在 DSH 桌面端的插件管理器中把本目录作为本地 bundle 安装；本机已安装到 desktop profile。插件只使用公开的 Client API，不修改 DSH 应用本体。
