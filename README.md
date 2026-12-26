@@ -6,7 +6,13 @@
 
 ## 安装
 
-需要 DeepSeek Harness `^0.3.0-rc.5`。尚未发布到 npm；可使用 GitHub 源码安装：
+需要 DeepSeek Harness `^0.3.0-rc.5`。可以直接从 npm 安装：
+
+```sh
+dsh plugin --profile web add dsh-chat-branches
+```
+
+也可以从 GitHub 源码安装：
 
 ```sh
 dsh plugin --profile web add github:huoshicang/dsh-chat-branches
