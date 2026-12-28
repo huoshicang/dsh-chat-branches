@@ -6,7 +6,7 @@
 
 ## 安装
 
-需要 DeepSeek Harness `^0.3.0-rc.5`。可以直接从 npm 安装：
+支持 DeepSeek Harness `>=0.3.0-rc.5`。可以直接从 npm 安装：
 
 ```sh
 dsh plugin --profile web add dsh-chat-branches
@@ -69,7 +69,7 @@ dsh plugin --profile web add github:huoshicang/dsh-chat-branches
 
 ## 开发与验证
 
-- 依赖运行中的 DSH `^0.3.0-rc.5` 的公共 Client API（sessions、uiWorkspace、slots、locale），不修改 app.asar。
+- 依赖 DSH 的公共 Client API（sessions、uiWorkspace、slots、locale），不修改 app.asar；支持 `>=0.3.0-rc.5`。
 - 本地开发可以把本目录作为本地 bundle 安装到 DSH profile，并重新加载页面使修改后的客户端模块生效。静态检查：`node --check client.js && node --check index.js`。
 
 ## 验收路径
