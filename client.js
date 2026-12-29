@@ -4,7 +4,7 @@
   var STORAGE_KEY = 'dsh-chat-branches:v2'
 
   function emptyRegistry() {
-    return { version: 2, groups: {}, bySession: {} }
+    return { version: 2, groups: {}, bySession: {}, hiddenHistory: {} }
   }
 
   function isRecord(value) {
@@ -52,6 +52,18 @@
           if (!isRecord(result.bySession[sessionId])) result.bySession[sessionId] = {}
           result.bySession[sessionId][key] = groupId
         })
+      })
+    }
+
+    if (isRecord(value.hiddenHistory)) {
+      Object.keys(value.hiddenHistory).forEach(function (sessionId) {
+        if (sessionId.length > 0 && value.hiddenHistory[sessionId] === true) result.hiddenHistory[sessionId] = true
+      })
+    } else {
+      // v2 registries written before hiddenHistory existed already contain our branch sessions.
+      // Treat every member as one answer-switch surface so their old inherited-history rows vanish too.
+      Object.keys(result.groups).forEach(function (groupId) {
+        result.groups[groupId].members.forEach(function (member) { result.hiddenHistory[member] = true })
       })
     }
     return result
@@ -113,7 +125,10 @@
 
     bySession[sourceSessionId] = Object.assign({}, sourceMap, { [key]: groupId })
     bySession[childSessionId] = Object.assign({}, isRecord(bySession[childSessionId]) ? bySession[childSessionId] : {}, { [key]: groupId })
-    publishRegistry({ version: 2, groups: groups, bySession: bySession })
+    var hiddenHistory = Object.assign({}, current.hiddenHistory)
+    hiddenHistory[sourceSessionId] = true
+    hiddenHistory[childSessionId] = true
+    publishRegistry({ version: 2, groups: groups, bySession: bySession, hiddenHistory: hiddenHistory })
     return groupId
   }
 
@@ -130,6 +145,9 @@
   /** Keep only members still present in the Host session catalog. */
   function pruneRegistry(current, liveSessionIds) {
     var next = emptyRegistry()
+    Object.keys(current.hiddenHistory || {}).forEach(function (sessionId) {
+      if (current.hiddenHistory[sessionId] === true && liveSessionIds.has(sessionId)) next.hiddenHistory[sessionId] = true
+    })
     Object.keys(current.groups).forEach(function (key) {
       var group = current.groups[key]
       var members = group.members.filter(function (member) { return liveSessionIds.has(member) })
@@ -217,7 +235,7 @@
         answersLabel: '切换回答',
         answerPosition: '第 {index} / {total} 个回答',
         dialogTitle: '编辑已发送的消息',
-        dialogHint: '发送后会从这条消息处分出新对话，原对话和已有回答会保留。',
+        dialogHint: '发送后会按新内容重新生成这个回答，可在同一处切换新旧回答。',
         editedLabel: '编辑后的消息',
         send: '发送',
         sending: '正在发送…',
@@ -229,8 +247,8 @@
         ambiguousHint: '这一轮包含多条用户消息，暂时无法确定要重试哪一条。',
         busyHint: '请等待当前回答结束后再操作。',
         accessHint: '当前会话没有编辑或重试权限。',
-        unavailableHint: '这条消息暂时无法创建新分支。',
-        boundaryUnavailable: '没有找到安全的分支点，可能部分历史尚未加载。',
+        unavailableHint: '这条消息暂时无法重新生成回答。',
+        boundaryUnavailable: '找不到可重新生成的位置，可能部分历史尚未加载。',
         failed: '操作失败：{message}',
       }
 
@@ -242,7 +260,7 @@
         answersLabel: 'Switch answers',
         answerPosition: 'Answer {index} of {total}',
         dialogTitle: 'Edit sent message',
-        dialogHint: 'Sending creates a new branch at this message. The original conversation and its answers are preserved.',
+        dialogHint: 'Sending generates a fresh answer to your edited message. You can switch between the old and new answers here.',
         editedLabel: 'Edited message',
         send: 'Send',
         sending: 'Sending…',
@@ -254,8 +272,8 @@
         ambiguousHint: 'This turn contains more than one user message, so the message to retry is unclear.',
         busyHint: 'Wait for the current answer to finish first.',
         accessHint: 'This session does not allow editing or retrying.',
-        unavailableHint: 'A new branch cannot be created for this message right now.',
-        boundaryUnavailable: 'No safe branch point was found. Some earlier history may not be loaded yet.',
+        unavailableHint: 'This message cannot be regenerated right now.',
+        boundaryUnavailable: 'Could not find a safe point to regenerate this answer. Some earlier history may not be loaded yet.',
         failed: 'Action failed: {message}',
       }
 
@@ -307,9 +325,22 @@
         '.dsh-chat-branches-btn-secondary:hover:not([disabled]) { background: var(--dsw-alias-interactive-bg-hover, rgba(255,255,255,.08)); }',
         '.dsh-chat-branches-btn-primary { background: var(--dsw-alias-button-primary-fill, #2f66e0); color: var(--dsw-alias-label-primary-foreground, #fff); font-weight: 500; }',
         '.dsh-chat-branches-btn-primary:hover:not([disabled]) { background: var(--dsw-alias-button-primary-hover, #2052c4); }',
+        '.dsh-chat-branches-inherited-history { display: flex; align-items: center; gap: 12px; padding: 2px 0 20px; -webkit-user-select: none; user-select: none; }',
+        '.dsh-chat-branches-inherited-history-line { flex: 1 1 0; min-width: 16px; border-top: 0.5px solid var(--dsw-alias-border-l2); }',
+        '.dsh-chat-branches-inherited-history-caption { flex: 0 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--dsw-alias-label-tertiary); }',
+        '.dsh-chat-branches-inherited-history-icon { flex: none; width: calc(14px + var(--dsh-content-font-delta, 0px)); height: calc(14px + var(--dsh-content-font-delta, 0px)); }',
+        '.dsh-chat-branches-inherited-history-label { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: var(--dsh-content-font-size-secondary, 13px); line-height: calc(24px + var(--dsh-content-font-delta, 0px)); text-overflow: ellipsis; white-space: nowrap; }',
         '@media (max-width: 520px) { .dsh-chat-branches-form { padding: 16px; } }',
         '@media (prefers-reduced-motion: reduce) { .dsh-chat-branches-action { transition: none; } }',
       ].join('\n')
+
+      function BranchIcon() {
+        return h('svg', { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1, strokeLinecap: 'round', strokeLinejoin: 'round', className: 'dsh-chat-branches-inherited-history-icon', 'aria-hidden': true, focusable: false },
+          h('path', { d: 'M1.015 8H5.696c.723 0 1.084 0 1.425-.08a2.7 2.7 0 0 0 .857-.35c.3-.18.558-.433 1.075-.939l2.275-2.225' }),
+          h('path', { d: 'M1.012 8h4.684c.723 0 1.084 0 1.425.08a2.7 2.7 0 0 1 .857.35c.3.18.558.433 1.075.939l2.275 2.225' }),
+          h('circle', { cx: 12.4502, cy: 3.3079, r: 1.56962 }),
+          h('circle', { cx: 12.4502, cy: 12.6921, r: 1.56962 }))
+      }
 
       function Icon(name) {
         var paths = {
@@ -436,6 +467,19 @@
 
           function useRegistry() {
             return React.useSyncExternalStore(subscribeRegistry, getRegistry, getRegistry)
+          }
+
+          function InheritedHistoryNodeView(props) {
+            var registry = useRegistry()
+            var origin = props.useSessions(function (state) { return state.byId[props.sessionId]?.origin })
+            if (origin === 'rewind' || registry.hiddenHistory[props.sessionId] === true) return null
+            var label = props.t('message.inheritedHistory')
+            return h('div', { className: 'dsh-chat-branches-inherited-history', role: 'separator', 'aria-label': label },
+              h('span', { className: 'dsh-chat-branches-inherited-history-line', 'aria-hidden': true }),
+              h('span', { className: 'dsh-chat-branches-inherited-history-caption', 'aria-hidden': true },
+                BranchIcon(),
+                h('span', { className: 'dsh-chat-branches-inherited-history-label' }, label)),
+              h('span', { className: 'dsh-chat-branches-inherited-history-line', 'aria-hidden': true }))
           }
 
           function UserEditActions(props) {
@@ -692,6 +736,17 @@
               id: 'dsh-chat-branches.tail-fallback',
               locale: NS,
             }, TurnTailActions)
+          })
+          // Edits and retries keep the preceding messages. The supported keyed-slot
+          // fallback hides DSH's inherited-history divider only for those answer-switch
+          // surfaces; every other forked conversation retains the built-in divider.
+          ctx.slots.inject('conversation.chat.node', function () {
+            return ctx.slots.register({
+              name: 'conversation.chat.node',
+              key: 'inherited-history',
+              priority: -10,
+              locale: 'chat',
+            }, InheritedHistoryNodeView)
           })
         },
       }
