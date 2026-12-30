@@ -1,6 +1,6 @@
 {
   "name": "dsh-chat-branches",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "type": "module",
   "description": "Edit and resend a sent message, retry an answer, and switch between answers in DSH Chat.",
   "license": "MIT",

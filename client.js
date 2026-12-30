@@ -1,80 +1,153 @@
 (function () {
   'use strict'
 
-  var STORAGE_KEY = 'dsh-chat-branches:v2'
+var STORAGE_KEY = 'dsh-chat-branches:v3'
+  var LEGACY_KEY = 'dsh-chat-branches:v2'
+  var REVISION_COMMAND = '/chat-branches-rewrite '
+  var pendingMutations = Object.create(null)
+  var observedMaxTurns = Object.create(null)
+  var visibilityRefresher = null
 
   function emptyRegistry() {
-    return { version: 2, groups: {}, bySession: {}, hiddenHistory: {} }
+    return { version: 3, hiddenHistory: {}, sessions: {} }
   }
 
   function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
   }
 
-  function isBranchKey(key) {
-    return /^turn:\d+$/.test(key)
+  function isTurn(value) {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0
   }
 
-  function branchKey(turnNo) {
-    return 'turn:' + String(turnNo)
+  function cloneSessionState(state) {
+    return Object.assign({}, state, { revisions: Object.assign({}, state.revisions), groups: Object.assign({}, state.groups) })
+  }
+
+  function normalizeSession(value) {
+    if (!isRecord(value) || !isRecord(value.revisions)) return null
+    var keys = Object.keys(value.revisions)
+    var revisions = {}
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i]
+      var source = value.revisions[key]
+      if (!isRecord(source) || source.id !== key || typeof source.id !== 'string') return null
+      if (source.parentId !== null && (typeof source.parentId !== 'string' || source.parentId.length === 0)) return null
+      if (!isTurn(source.rawStartTurn)) return null
+      if (source.rawEndTurn !== null && (!isTurn(source.rawEndTurn) || source.rawEndTurn < source.rawStartTurn)) return null
+      if (source.replacedTurn !== null && !isTurn(source.replacedTurn)) return null
+      revisions[key] = {
+        id: key,
+        parentId: source.parentId,
+        createdAt: typeof source.createdAt === 'number' && isFinite(source.createdAt) ? source.createdAt : 0,
+        replacedTurn: source.replacedTurn === null ? null : source.replacedTurn,
+        rawStartTurn: source.rawStartTurn,
+        rawEndTurn: source.rawEndTurn === null ? null : source.rawEndTurn,
+      }
+    }
+
+    var rootId = null
+    Object.keys(revisions).forEach(function (id) { if (revisions[id].parentId === null && rootId === null) rootId = id })
+    if (rootId === null) return null
+    var connected = {}
+    connected[rootId] = revisions[rootId]
+    var grew = true
+    while (grew) {
+      grew = false
+      Object.keys(revisions).forEach(function (id) {
+        if (connected[id] !== undefined) return
+        var parentId = revisions[id].parentId
+        if (typeof parentId === 'string' && connected[parentId] !== undefined) {
+          connected[id] = revisions[id]
+          grew = true
+        }
+      })
+    }
+    var ids = Object.keys(connected)
+    if (ids.length === 0) return null
+
+    var depth = {}
+    function depthOf(id) {
+      if (depth[id] !== undefined) return depth[id]
+      var parentId = connected[id].parentId
+      depth[id] = parentId === null || connected[parentId] === undefined ? 0 : depthOf(parentId) + 1
+      return depth[id]
+    }
+    ids.forEach(depthOf)
+    var deepest = rootId
+    ids.forEach(function (id) { if (depthOf(id) > depthOf(deepest)) deepest = id })
+
+    var groups = {}
+    if (isRecord(value.groups)) {
+      Object.keys(value.groups).forEach(function (key) {
+        if (!/^[1-9][0-9]*$/.test(key)) return
+        var group = value.groups[key]
+        if (!isRecord(group) || !Array.isArray(group.members)) return
+        var members = []
+        group.members.forEach(function (id) {
+          if (typeof id === 'string' && connected[id] !== undefined && members.indexOf(id) < 0) members.push(id)
+        })
+        if (members.length < 2) return
+        groups[key] = { ordinal: Number(key), members: members }
+      })
+    }
+
+    return {
+      activeId: connected[value.activeId] !== undefined ? value.activeId : rootId,
+      liveId: connected[value.liveId] !== undefined ? value.liveId : deepest,
+      revisions: connected,
+      groups: groups,
+    }
   }
 
   function normalizeRegistry(value) {
     var result = emptyRegistry()
-    if (!isRecord(value) || value.version !== 2) return result
-
-    if (isRecord(value.groups)) {
-      Object.keys(value.groups).forEach(function (key) {
-        var group = value.groups[key]
-        if (!isRecord(group) || typeof group.id !== 'string' || !Array.isArray(group.members)) return
-        var members = []
-        group.members.forEach(function (member) {
-          if (typeof member === 'string' && member.length > 0 && members.indexOf(member) < 0) members.push(member)
-        })
-        if (members.length < 2) return
-        result.groups[key] = {
-          id: group.id,
-          createdAt: typeof group.createdAt === 'number' && isFinite(group.createdAt) ? group.createdAt : 0,
-          members: members,
-        }
-      })
-    }
-
-    if (isRecord(value.bySession)) {
-      Object.keys(value.bySession).forEach(function (sessionId) {
-        var mapping = value.bySession[sessionId]
-        if (!isRecord(mapping)) return
-        Object.keys(mapping).forEach(function (key) {
-          var groupId = mapping[key]
-          if (!isBranchKey(key) || typeof groupId !== 'string') return
-          var group = result.groups[groupId]
-          if (group === undefined || group.members.indexOf(sessionId) < 0) return
-          if (!isRecord(result.bySession[sessionId])) result.bySession[sessionId] = {}
-          result.bySession[sessionId][key] = groupId
-        })
-      })
-    }
-
+    if (!isRecord(value) || value.version !== 3) return result
     if (isRecord(value.hiddenHistory)) {
       Object.keys(value.hiddenHistory).forEach(function (sessionId) {
         if (sessionId.length > 0 && value.hiddenHistory[sessionId] === true) result.hiddenHistory[sessionId] = true
       })
-    } else {
-      // v2 registries written before hiddenHistory existed already contain our branch sessions.
-      // Treat every member as one answer-switch surface so their old inherited-history rows vanish too.
-      Object.keys(result.groups).forEach(function (groupId) {
-        result.groups[groupId].members.forEach(function (member) { result.hiddenHistory[member] = true })
+    }
+    if (isRecord(value.sessions)) {
+      Object.keys(value.sessions).forEach(function (sessionId) {
+        if (sessionId.length === 0) return
+        var state = normalizeSession(value.sessions[sessionId])
+        if (state !== null) result.sessions[sessionId] = state
       })
     }
     return result
   }
 
-  var registry = emptyRegistry()
-  try {
-    var savedRegistry = window.localStorage.getItem(STORAGE_KEY)
-    if (savedRegistry !== null) registry = normalizeRegistry(JSON.parse(savedRegistry))
-  } catch (error) {}
+  function readRegistry() {
+    var result = emptyRegistry()
+    try {
+      var raw = window.localStorage.getItem(STORAGE_KEY)
+      if (raw !== null) result = normalizeRegistry(JSON.parse(raw))
+      if (Object.keys(result.hiddenHistory).length === 0) {
+        var legacyRaw = window.localStorage.getItem(LEGACY_KEY)
+        if (legacyRaw !== null) {
+          var legacy = JSON.parse(legacyRaw)
+          if (isRecord(legacy)) {
+            if (isRecord(legacy.hiddenHistory)) {
+              Object.keys(legacy.hiddenHistory).forEach(function (sessionId) {
+                if (legacy.hiddenHistory[sessionId] === true) result.hiddenHistory[sessionId] = true
+              })
+            } else if (isRecord(legacy.groups)) {
+              Object.keys(legacy.groups).forEach(function (key) {
+                var group = legacy.groups[key]
+                if (isRecord(group) && Array.isArray(group.members)) group.members.forEach(function (sessionId) {
+                  if (typeof sessionId === 'string') result.hiddenHistory[sessionId] = true
+                })
+              })
+            }
+          }
+        }
+      }
+    } catch (error) {}
+    return result
+  }
 
+  var registry = readRegistry()
   var registryListeners = new Set()
 
   function getRegistry() {
@@ -92,126 +165,179 @@
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
     } catch (error) {}
     registryListeners.forEach(function (listener) { listener() })
+    if (visibilityRefresher !== null) {
+      try { visibilityRefresher() } catch (error) {}
+    }
   }
 
   function refreshRegistry() {
     try {
-      var raw = window.localStorage.getItem(STORAGE_KEY)
-      var next = raw === null ? emptyRegistry() : normalizeRegistry(JSON.parse(raw))
+      var next = readRegistry()
       var changed = JSON.stringify(registry) !== JSON.stringify(next)
       registry = next
       if (changed) registryListeners.forEach(function (listener) { listener() })
+      if (visibilityRefresher !== null) visibilityRefresher()
     } catch (error) {}
   }
 
-  function recordBranch(sourceSessionId, turnNo, childSessionId) {
-    var current = registry
-    var groups = Object.assign({}, current.groups)
-    var bySession = Object.assign({}, current.bySession)
-    var key = branchKey(turnNo)
-    var sourceMap = isRecord(bySession[sourceSessionId]) ? bySession[sourceSessionId] : {}
-    var groupId = sourceMap[key]
-    var group = typeof groupId === 'string' ? groups[groupId] : undefined
-
-    if (group === undefined) {
-      groupId = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
-      group = { id: groupId, createdAt: Date.now(), members: [sourceSessionId] }
-    }
-
-    var members = group.members.slice()
-    if (members.indexOf(sourceSessionId) < 0) members.push(sourceSessionId)
-    if (members.indexOf(childSessionId) < 0) members.push(childSessionId)
-    groups[groupId] = { id: group.id, createdAt: group.createdAt, members: members }
-
-    bySession[sourceSessionId] = Object.assign({}, sourceMap, { [key]: groupId })
-    bySession[childSessionId] = Object.assign({}, isRecord(bySession[childSessionId]) ? bySession[childSessionId] : {}, { [key]: groupId })
-    var hiddenHistory = Object.assign({}, current.hiddenHistory)
-    hiddenHistory[sourceSessionId] = true
-    hiddenHistory[childSessionId] = true
-    publishRegistry({ version: 2, groups: groups, bySession: bySession, hiddenHistory: hiddenHistory })
-    return groupId
-  }
-
-  function getBranchGroup(current, sessionId, turnNo) {
-    var mapping = current.bySession[sessionId]
-    if (!isRecord(mapping)) return null
-    var groupId = mapping[branchKey(turnNo)]
-    if (typeof groupId !== 'string') return null
-    var group = current.groups[groupId]
-    if (!isRecord(group) || !Array.isArray(group.members) || group.members.indexOf(sessionId) < 0) return null
-    return group
-  }
-
-  /** Keep only members still present in the Host session catalog. */
   function pruneRegistry(current, liveSessionIds) {
     var next = emptyRegistry()
     Object.keys(current.hiddenHistory || {}).forEach(function (sessionId) {
       if (current.hiddenHistory[sessionId] === true && liveSessionIds.has(sessionId)) next.hiddenHistory[sessionId] = true
     })
-    Object.keys(current.groups).forEach(function (key) {
-      var group = current.groups[key]
-      var members = group.members.filter(function (member) { return liveSessionIds.has(member) })
-      if (members.length < 2) return
-      next.groups[key] = { id: group.id, createdAt: group.createdAt, members: members }
-    })
-    Object.keys(current.bySession).forEach(function (sessionId) {
-      var mapping = current.bySession[sessionId]
-      Object.keys(mapping).forEach(function (key) {
-        var groupId = mapping[key]
-        var group = next.groups[groupId]
-        if (group === undefined || group.members.indexOf(sessionId) < 0 || !liveSessionIds.has(sessionId)) return
-        if (!isRecord(next.bySession[sessionId])) next.bySession[sessionId] = {}
-        next.bySession[sessionId][key] = groupId
-      })
+    Object.keys(current.sessions || {}).forEach(function (sessionId) {
+      if (liveSessionIds.has(sessionId) && current.sessions[sessionId] !== undefined) next.sessions[sessionId] = current.sessions[sessionId]
     })
     return JSON.stringify(next) === JSON.stringify(current) ? current : next
   }
 
-  function branchError(key, message) {
-    var error = new Error(message || key)
-    error.userKey = key
-    return error
+  function stateFor(current, sessionId) {
+    return current && current.sessions && current.sessions[sessionId] ? current.sessions[sessionId] : null
   }
 
-  /** Locate the last safe completed-prefix boundary before the target turn. */
-  function safeForkBoundary(entries, turnNo, hasMore) {
-    var bySeq = new Map()
-    for (var i = 0; i < entries.length; i++) {
-      var entry = entries[i]
-      if (!entry || entry.type !== 'event' || !entry.event || typeof entry.event.seq !== 'number') continue
-      bySeq.set(entry.event.seq, entry.event)
+  function chainOf(state, revisionId) {
+    var chain = []
+    var seen = new Set()
+    var id = revisionId
+    while (typeof id === 'string' && !seen.has(id)) {
+      var revision = state && state.revisions ? state.revisions[id] : undefined
+      if (!revision) break
+      seen.add(id)
+      chain.push(revision)
+      id = revision.parentId
     }
-    var events = Array.from(bySeq.values()).sort(function (a, b) { return a.seq - b.seq })
-    var targetStart = events.find(function (event) {
-      return event.type === 'turn/start' && event.data && event.data.turn === turnNo
-    })
-    if (targetStart === undefined) {
-      throw branchError('boundaryUnavailable', 'The start of the target turn is not loaded.')
-    }
+    return chain.reverse()
+  }
 
-    var before = events.filter(function (event) { return event.seq < targetStart.seq })
-    var previousEndIndex = -1
-    for (var j = before.length - 1; j >= 0; j--) {
-      if (before[j].type === 'turn/end') { previousEndIndex = j; break }
+  function visibleIntervals(state) {
+    if (state === null) return null
+    var chain = chainOf(state, state.activeId)
+    var intervals = []
+    for (var i = 0; i < chain.length; i++) {
+      var revision = chain[i]
+      var next = chain[i + 1]
+      var start = i === 0 && revision.parentId === null ? 0 : revision.rawStartTurn
+      var end = next ? next.replacedTurn - 1 : revision.rawEndTurn
+      if (typeof end === 'number' && end >= start) intervals.push([start, end])
     }
-    if (previousEndIndex < 0 && hasMore) {
-      throw branchError('boundaryUnavailable', 'The previous completed turn is not loaded.')
-    }
+    return intervals
+  }
 
-    var boundary = previousEndIndex >= 0 ? before[previousEndIndex].seq : null
-    var scan = previousEndIndex >= 0 ? before.slice(previousEndIndex + 1) : before
-    for (var k = 0; k < scan.length; k++) {
-      var event = scan[k]
-      var stopsPrefix = event.type === 'turn/start'
-        || event.type === 'agent/inbox/spliced'
-        || (event.type === 'user/message' && event.surfaceOp === 'append')
-      if (stopsPrefix) break
-      boundary = event.seq
+  function isTurnVisible(state, turn) {
+    var intervals = visibleIntervals(state)
+    if (intervals === null) return true
+    for (var i = 0; i < intervals.length; i++) {
+      if (turn >= intervals[i][0] && turn <= intervals[i][1]) return true
     }
-    if (boundary === null) {
-      throw branchError('boundaryUnavailable', 'No safe completed prefix precedes this message.')
+    return false
+  }
+
+  function highestRawTurn(chat) {
+    if (!chat) return 0
+    var max = 0
+    var timeline = chat.timeline
+    if (timeline && Array.isArray(timeline.turnOrder)) {
+      for (var i = 0; i < timeline.turnOrder.length; i++) {
+        var ordered = timeline.turnOrder[i]
+        if (typeof ordered === 'number' && ordered > max) max = ordered
+      }
     }
-    return boundary
+    try {
+      if (chat.nodes && typeof chat.nodes.values === 'function') {
+        var values = Array.from(chat.nodes.values())
+        for (var j = 0; j < values.length; j++) {
+          var node = values[j]
+          if (!node) continue
+          var locationTurn = node.location && node.location.turn && node.location.turn.turn
+          if (typeof locationTurn === 'number' && locationTurn > max) max = locationTurn
+          var dataTurn = node.data && node.data.turn
+          if (typeof dataTurn === 'number' && dataTurn > max) max = dataTurn
+          if (dataTurn && typeof dataTurn === 'object' && typeof dataTurn.turn === 'number' && dataTurn.turn > max) max = dataTurn.turn
+        }
+      }
+    } catch (error) {}
+    return max
+  }
+
+  function syncSessionTracker(sessionId, chat) {
+    var max = highestRawTurn(chat)
+    if (max > 0) observedMaxTurns[sessionId] = Math.max(observedMaxTurns[sessionId] || 0, max)
+    if (pendingMutations[sessionId]) return
+    var state = stateFor(registry, sessionId)
+    var next = null
+    if (state === null) {
+      if (max <= 0) return
+      next = Object.assign({}, registry, {
+        sessions: Object.assign({}, registry.sessions, {
+          [sessionId]: {
+            activeId: 'root',
+            liveId: 'root',
+            revisions: { root: { id: 'root', parentId: null, createdAt: 0, replacedTurn: null, rawStartTurn: 0, rawEndTurn: max } },
+            groups: {},
+          },
+        }),
+      })
+    } else {
+      var live = state.revisions[state.liveId]
+      if (!live) return
+      var end = live.rawEndTurn === null ? -1 : live.rawEndTurn
+      if (max > end) {
+        var updated = cloneSessionState(state)
+        updated.revisions[live.id] = Object.assign({}, live, { rawEndTurn: max })
+        if (state.activeId !== state.liveId) updated.activeId = state.liveId
+        next = Object.assign({}, registry, { sessions: Object.assign({}, registry.sessions, { [sessionId]: updated }) })
+      }
+    }
+    if (next !== null) publishRegistry(next)
+  }
+
+  function setActiveRevision(sessionId, revisionId) {
+    var state = stateFor(registry, sessionId)
+    if (state === null || state.revisions[revisionId] === undefined || state.activeId === revisionId) return
+    var nextState = cloneSessionState(state)
+    nextState.activeId = revisionId
+    publishRegistry(Object.assign({}, registry, { sessions: Object.assign({}, registry.sessions, { [sessionId]: nextState }) }))
+  }
+
+  function newRevisionId() {
+    return 'r' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 9)
+  }
+
+  function recordRevision(input) {
+    var current = registry
+    var state = stateFor(current, input.sessionId)
+    if (state === null) {
+      state = {
+        activeId: 'root',
+        liveId: 'root',
+        revisions: { root: { id: 'root', parentId: null, createdAt: 0, replacedTurn: null, rawStartTurn: 0, rawEndTurn: input.maxBeforeTurn } },
+        groups: {},
+      }
+    }
+    var parent = state.revisions[state.liveId]
+    if (!parent) throw new Error('Could not find the current conversation position.')
+    var nextState = cloneSessionState(state)
+    var parentEnd = Math.max(input.maxBeforeTurn, parent.rawEndTurn === null ? input.maxBeforeTurn : parent.rawEndTurn)
+    nextState.revisions[parent.id] = Object.assign({}, parent, { rawEndTurn: parentEnd })
+    var child = {
+      id: newRevisionId(),
+      parentId: parent.id,
+      createdAt: Date.now(),
+      replacedTurn: input.turnNo,
+      rawStartTurn: input.maxBeforeTurn + 1,
+      rawEndTurn: input.maxBeforeTurn + 1,
+    }
+    nextState.revisions[child.id] = child
+    var key = String(input.ordinal)
+    var previousGroup = nextState.groups[key]
+    var members = previousGroup && Array.isArray(previousGroup.members) ? previousGroup.members.slice() : [parent.id]
+    if (members.indexOf(parent.id) < 0) members.unshift(parent.id)
+    members.push(child.id)
+    nextState.groups[key] = { ordinal: input.ordinal, members: members }
+    nextState.activeId = child.id
+    nextState.liveId = child.id
+    observedMaxTurns[input.sessionId] = Math.max(observedMaxTurns[input.sessionId] || 0, input.maxBeforeTurn)
+    publishRegistry(Object.assign({}, current, { sessions: Object.assign({}, current.sessions, { [input.sessionId]: nextState }) }))
   }
 
   function messageText(error) {
@@ -246,6 +372,7 @@
         attachmentsHint: '这条消息包含图片或文件，暂时不能编辑或重试。',
         ambiguousHint: '这一轮包含多条用户消息，暂时无法确定要重试哪一条。',
         busyHint: '请等待当前回答结束后再操作。',
+        earlierAnswerHint: '当前正在查看较早的回答。切回最新回答后，才能继续编辑或重试。',
         accessHint: '当前会话没有编辑或重试权限。',
         unavailableHint: '这条消息暂时无法重新生成回答。',
         boundaryUnavailable: '找不到可重新生成的位置，可能部分历史尚未加载。',
@@ -271,6 +398,7 @@
         attachmentsHint: 'Messages containing images or files cannot be edited or retried yet.',
         ambiguousHint: 'This turn contains more than one user message, so the message to retry is unclear.',
         busyHint: 'Wait for the current answer to finish first.',
+        earlierAnswerHint: 'You are viewing an earlier answer. Switch back to the latest answer to edit or retry again.',
         accessHint: 'This session does not allow editing or retrying.',
         unavailableHint: 'This message cannot be regenerated right now.',
         boundaryUnavailable: 'Could not find a safe point to regenerate this answer. Some earlier history may not be loaded yet.',
@@ -413,60 +541,130 @@
       }
 
       return {
-        inject: ['slots', 'sessions', 'uiWorkspace', 'locale'],
+        inject: ['slots', 'sessions', 'locale', 'remote', 'remote:commands'],
         apply: function (ctx) {
           var sessions = ctx.get('sessions')
-          var uiWorkspace = ctx.get('uiWorkspace')
+          var dynamicStyle = null
+          var scopeCounter = 0
 
           ctx.effect(function () { return ctx.locale.register(NS, { zh: zh, en: en }) })
+
+          function refreshVisibilityRules() {
+            if (dynamicStyle === null) return
+            var roots = document.querySelectorAll('[data-dsh-cb-scope][data-dsh-cb-session]')
+            var parts = []
+            var seen = new Set()
+            for (var i = 0; i < roots.length; i++) {
+              var root = roots[i]
+              var token = root.getAttribute('data-dsh-cb-scope')
+              var sessionId = root.getAttribute('data-dsh-cb-session')
+              if (!token || !sessionId || seen.has(token)) continue
+              seen.add(token)
+              var state = stateFor(registry, sessionId)
+              if (state === null) continue
+              var max = observedMaxTurns[sessionId] || 0
+              Object.keys(state.revisions).forEach(function (id) {
+                var end = state.revisions[id].rawEndTurn
+                if (typeof end === 'number' && end > max) max = end
+              })
+              for (var turn = 1; turn <= max; turn++) {
+                if (isTurnVisible(state, turn)) continue
+                parts.push('[data-dsh-cb-scope="' + token + '"] [data-chat-turn="' + turn + '"] { display: none !important; }')
+              }
+            }
+            dynamicStyle.textContent = parts.join('\n')
+          }
 
           ctx.effect(function () {
             var style = document.createElement('style')
             style.setAttribute('data-dsh-chat-branches', 'style')
             style.textContent = CSS
             document.head.appendChild(style)
-            return function () { style.remove() }
+            var rules = document.createElement('style')
+            rules.setAttribute('data-dsh-chat-branches', 'visibility')
+            document.head.appendChild(rules)
+            dynamicStyle = rules
+            visibilityRefresher = refreshVisibilityRules
+            refreshVisibilityRules()
+            return function () {
+              style.remove()
+              rules.remove()
+              dynamicStyle = null
+              visibilityRefresher = null
+            }
           })
 
           ctx.effect(function () {
-            var onStorage = function (event) { if (event.key === STORAGE_KEY) refreshRegistry() }
+            var onStorage = function (event) {
+              if (event.key === STORAGE_KEY || event.key === LEGACY_KEY) refreshRegistry()
+            }
             window.addEventListener('storage', onStorage)
             return function () { window.removeEventListener('storage', onStorage) }
           })
 
           ctx.effect(function () {
             var syncMembership = function () {
-              var state = sessions.list.getSnapshot()
-              if (!state || state.phase !== 'ready' || !Array.isArray(state.ids)) return
-              var next = pruneRegistry(registry, new Set(state.ids))
+              var catalog = sessions.list.getSnapshot()
+              if (!catalog || catalog.phase !== 'ready' || !Array.isArray(catalog.ids)) return
+              var liveIds = new Set(catalog.ids)
+              var next = pruneRegistry(registry, liveIds)
+              Object.keys(observedMaxTurns).forEach(function (sessionId) {
+                if (!liveIds.has(sessionId)) delete observedMaxTurns[sessionId]
+              })
               if (next !== registry) publishRegistry(next)
             }
             syncMembership()
             return sessions.list.subscribe(syncMembership)
           })
 
-          async function createBranch(input) {
-            return sessions.using(input.sessionId, { source: 'chat-branches' }, async function (ref) {
-              await ref.ready
-              var eventWindow = ref.binding.eventSource.getSnapshot()
-              var boundary = safeForkBoundary(eventWindow.entries, input.turnNo, eventWindow.hasMore)
-              var childId = await uiWorkspace.forkSession(input.sessionId, undefined, { atSeq: boundary })
-              var result = await sessions.using(childId, { source: 'chat-branches' }, async function (child) {
-                await child.ready
-                return child.binding.session.prompt([{ type: 'text', text: input.text }], 'queue')
-              })
-              if (!result || result.ok !== true) {
-                var reason = result && result.error && result.error.message ? result.error.message : 'Prompt was not accepted.'
-                throw new Error(reason)
+          function useRegistry() {
+            return React.useSyncExternalStore(subscribeRegistry, getRegistry, getRegistry)
+          }
+
+          function useVisibilityAnchor(sessionId, chat) {
+            var anchorRef = React.useRef(null)
+            React.useEffect(function () {
+              var anchor = anchorRef.current
+              var root = anchor && anchor.closest ? anchor.closest('[data-chat-flow]') : null
+              if (root) {
+                if (!root.getAttribute('data-dsh-cb-scope')) {
+                  scopeCounter += 1
+                  root.setAttribute('data-dsh-cb-scope', 's' + String(scopeCounter))
+                }
+                root.setAttribute('data-dsh-cb-session', sessionId)
               }
-              recordBranch(input.sessionId, input.turnNo, childId)
-              uiWorkspace.openSession(childId)
-              return childId
+              syncSessionTracker(sessionId, chat)
+              refreshVisibilityRules()
+            })
+            return anchorRef
+          }
+
+          function visibleHumanNodes(chat, sessionId, current) {
+            var state = stateFor(current, sessionId)
+            if (state === null) return humanUserNodes(chat)
+            return humanUserNodes(chat).filter(function (node) {
+              var turnNo = userTurnNumber(node)
+              return typeof turnNo === 'number' && isTurnVisible(state, turnNo)
             })
           }
 
-          function useRegistry() {
-            return React.useSyncExternalStore(subscribeRegistry, getRegistry, getRegistry)
+          function ordinalOfHuman(humans, messageId, turnNo) {
+            for (var i = 0; i < humans.length; i++) {
+              var node = humans[i]
+              if (messageId !== undefined && node.data.messageId === messageId) return i + 1
+              if (messageId === undefined && userTurnNumber(node) === turnNo) return i + 1
+            }
+            return -1
+          }
+
+          function activeMemberIndex(state, members) {
+            if (state === null) return -1
+            var chain = chainOf(state, state.activeId)
+            var activeIds = new Set(chain.map(function (revision) { return revision.id }))
+            for (var i = members.length - 1; i >= 0; i--) {
+              if (activeIds.has(members[i])) return i
+            }
+            return -1
           }
 
           function InheritedHistoryNodeView(props) {
@@ -482,14 +680,39 @@
               h('span', { className: 'dsh-chat-branches-inherited-history-line', 'aria-hidden': true }))
           }
 
+          async function rewriteInPlace(input) {
+            var sessionId = input.sessionId
+            pendingMutations[sessionId] = true
+            try {
+              var payload = JSON.stringify({ text: input.text, seq: input.seq })
+              var result = await ctx.remote.commands.execute(sessionId, REVISION_COMMAND + payload, [])
+              if (!result || result.ok !== true) {
+                var reason = result && result.error && result.error.message ? result.error.message : 'The conversation did not accept this change.'
+                throw new Error(reason)
+              }
+              var executed = result.value
+              if (!executed || !executed.result) throw new Error('The conversation did not accept this change.')
+              if (executed.result.kind === 'error') throw new Error(executed.result.text || 'The conversation did not accept this change.')
+              recordRevision({
+                sessionId: sessionId,
+                ordinal: input.ordinal,
+                turnNo: input.turnNo,
+                maxBeforeTurn: input.maxBeforeTurn,
+              })
+            } finally {
+              delete pendingMutations[sessionId]
+              refreshVisibilityRules()
+            }
+          }
+
           function UserEditActions(props) {
             var t = makeT(props.t)
             var chat = props.useChat(function (snapshot) { return snapshot })
             var registry = useRegistry()
             var running = props.useSession(function (s) { return s.running || s.pendingSubmissions.length > 0 })
             var ready = props.useSession(function (s) { return s.openState === 'open' })
-            var forkAllowed = props.useAccess('session/fork')
             var promptAllowed = props.useAccess('session/prompt')
+            var scopeRef = useVisibilityAnchor(props.sessionId, chat)
             var state = React.useState(false)
             var open = state[0]
             var setOpen = state[1]
@@ -510,13 +733,16 @@
             var textareaId = React.useId()
             var editHintId = React.useId()
 
+            var humans = visibleHumanNodes(chat, props.sessionId, registry)
             var info = React.useMemo(function () {
-              var humans = humanUserNodes(chat)
               for (var i = 0; i < humans.length; i++) {
                 if (humans[i].data.messageId === props.messageId) return describeHuman(humans[i])
               }
               return null
-            }, [chat, props.messageId])
+            }, [chat, props.messageId, registry])
+            var ordinal = info === null ? -1 : ordinalOfHuman(humans, props.messageId)
+            var current = stateFor(registry, props.sessionId)
+            var historical = current !== null && current.activeId !== current.liveId
 
             React.useEffect(function () {
               if (!open) return
@@ -535,8 +761,8 @@
             if (info === null) return null
 
             var unsupported = info.hasNonText || info.turnNo === undefined || info.text.trim() === ''
-            var blocked = busy || !ready || running || forkAllowed === false || promptAllowed === false || unsupported
-            var reason = unsupported ? t('attachmentsHint') : !ready ? t('unavailableHint') : (forkAllowed === false || promptAllowed === false) ? t('accessHint') : (running || busy) ? t('busyHint') : t('editLabel')
+            var blocked = busy || !ready || running || promptAllowed === false || unsupported || historical
+            var reason = unsupported ? t('attachmentsHint') : !ready ? t('unavailableHint') : promptAllowed === false ? t('accessHint') : (running || busy) ? t('busyHint') : historical ? t('earlierAnswerHint') : t('editLabel')
 
             function openDialog() {
               if (blocked) return
@@ -560,18 +786,25 @@
 
             async function submit(event) {
               event.preventDefault()
-              if (busy) return
+              if (blocked) return
               if (draft.trim() === '') { setError(t('emptyError')); return }
               if (draft === info.text) { setError(t('unchangedError')); return }
               setBusy(true)
               setError('')
               try {
-                await createBranch({ sessionId: props.sessionId, turnNo: info.turnNo, text: draft })
+                await rewriteInPlace({
+                  sessionId: props.sessionId,
+                  turnNo: info.turnNo,
+                  ordinal: ordinal,
+                  seq: info.node.data.seq,
+                  text: draft,
+                  maxBeforeTurn: highestRawTurn(chat),
+                })
                 setBusy(false)
                 setOpen(false)
-              } catch (error) {
+              } catch (failure) {
                 setBusy(false)
-                setError(localizedError(t, error))
+                setError(localizedError(t, failure))
               }
             }
 
@@ -615,16 +848,18 @@
                 h('div', { className: 'dsh-chat-branches-buttons' },
                   h('button', { type: 'button', className: 'dsh-chat-branches-btn dsh-chat-branches-btn-secondary', disabled: busy, onClick: closeDialog }, t('cancel')),
                   h('button', { type: 'submit', className: 'dsh-chat-branches-btn dsh-chat-branches-btn-primary', disabled: busy }, busy ? t('sending') : t('send')))))
-              : null)
+              : null,
+              h('span', { ref: scopeRef, className: 'dsh-chat-branches-sr-only', 'aria-hidden': true }))
           }
 
           function RetryAndPager(props) {
             var t = makeT(props.t)
+            var chat = props.useChat(function (snapshot) { return snapshot })
             var registry = useRegistry()
             var running = props.useSession(function (s) { return s.running || s.pendingSubmissions.length > 0 })
             var ready = props.useSession(function (s) { return s.openState === 'open' })
-            var forkAllowed = props.useAccess('session/fork')
             var promptAllowed = props.useAccess('session/prompt')
+            var scopeRef = useVisibilityAnchor(props.sessionId, chat)
             var busyState = React.useState(false)
             var busy = busyState[0]
             var setBusy = busyState[1]
@@ -633,41 +868,56 @@
             var setError = errorState[1]
             var hintId = React.useId()
 
-            var group = getBranchGroup(registry, props.sessionId, props.turnNo)
-            var members = group ? group.members : []
-            var index = members.indexOf(props.sessionId)
+            var state = stateFor(registry, props.sessionId)
+            var humans = visibleHumanNodes(chat, props.sessionId, registry)
+            var ordinal = ordinalOfHuman(humans, props.messageId)
+            var humanIndex = ordinal - 1
+            var targetSeq = humanIndex >= 0 ? humans[humanIndex].data.seq : undefined
+            var group = state !== null && ordinal > 0 ? state.groups[String(ordinal)] : undefined
+            var members = group && Array.isArray(group.members) ? group.members : []
+            var index = activeMemberIndex(state, members)
+            var showPager = members.length > 1 && index >= 0
+            var historical = state !== null && state.activeId !== state.liveId
             var ambiguous = props.ambiguous === true
-            var unsupported = ambiguous || props.hasNonText || !props.text || props.text.trim() === '' || props.turnNo === undefined
-            var blocked = busy || !ready || running || forkAllowed === false || promptAllowed === false || unsupported
+            var unsupported = ambiguous || props.hasNonText || !props.text || props.text.trim() === '' || props.turnNo === undefined || targetSeq === undefined
+            var blocked = busy || !ready || running || promptAllowed === false || unsupported || historical
             var unsupportedReason = ambiguous ? t('ambiguousHint') : t('attachmentsHint')
-            var reason = unsupported ? unsupportedReason : !ready ? t('unavailableHint') : (forkAllowed === false || promptAllowed === false) ? t('accessHint') : (running || busy) ? t('busyHint') : t('retryLabel')
+            var reason = unsupported ? unsupportedReason : !ready ? t('unavailableHint') : promptAllowed === false ? t('accessHint') : (running || busy) ? t('busyHint') : historical ? t('earlierAnswerHint') : t('retryLabel')
 
             async function retry() {
               if (blocked) return
               setBusy(true)
               setError('')
               try {
-                await createBranch({ sessionId: props.sessionId, turnNo: props.turnNo, text: props.text })
+                await rewriteInPlace({
+                  sessionId: props.sessionId,
+                  turnNo: props.turnNo,
+                  ordinal: ordinal,
+                  seq: targetSeq,
+                  text: props.text,
+                  maxBeforeTurn: highestRawTurn(chat),
+                })
                 setBusy(false)
-              } catch (error) {
+              } catch (failure) {
                 setBusy(false)
-                setError(localizedError(t, error))
+                setError(localizedError(t, failure))
               }
             }
 
             function go(offset) {
-              if (index < 0) return
-              var next = members[index + offset]
-              if (next === undefined || next === props.sessionId) return
-              try { uiWorkspace.openSession(next) } catch (error) { setError(localizedError(t, error)) }
+              if (!showPager) return
+              var nextIndex = index + offset
+              if (nextIndex < 0 || nextIndex >= members.length) return
+              setActiveRevision(props.sessionId, members[nextIndex])
             }
 
-            var pager = index >= 0 && members.length > 1 ? h('span', { className: 'dsh-chat-branches-pager', role: 'group', 'aria-label': t('answersLabel') },
+            var pager = showPager ? h('span', { className: 'dsh-chat-branches-pager', role: 'group', 'aria-label': t('answersLabel') },
               h('button', { type: 'button', className: 'dsh-chat-branches-action dsh-chat-branches-page', 'aria-label': t('previousAnswer'), title: t('previousAnswer'), 'aria-disabled': index <= 0 ? 'true' : undefined, onClick: function () { if (index > 0) go(-1) } }, Icon('previous')),
               h('span', { className: 'dsh-chat-branches-count', 'aria-live': 'polite', 'aria-label': t('answerPosition', { index: index + 1, total: members.length }) }, (index + 1) + ' / ' + members.length),
               h('button', { type: 'button', className: 'dsh-chat-branches-action dsh-chat-branches-page', 'aria-label': t('nextAnswer'), title: t('nextAnswer'), 'aria-disabled': index >= members.length - 1 ? 'true' : undefined, onClick: function () { if (index < members.length - 1) go(1) } }, Icon('next'))) : null
 
             return h('div', { className: 'dsh-chat-branches-actions' + (props.fallback ? ' dsh-chat-branches-tail' : '') },
+              h('span', { ref: scopeRef, className: 'dsh-chat-branches-sr-only', 'aria-hidden': true }),
               h('button', {
                 type: 'button',
                 className: 'dsh-chat-branches-action',
@@ -684,7 +934,6 @@
           }
 
           function AssistantActions(props) {
-            var t = makeT(props.t)
             var chat = props.useChat(function (snapshot) { return snapshot })
             var info = React.useMemo(function () {
               if (!chat || !chat.nodes) return null
@@ -700,7 +949,6 @@
           }
 
           function TurnTailActions(props) {
-            var t = makeT(props.t)
             var chat = props.useChat(function (snapshot) { return snapshot })
             var tailData = React.useMemo(function () {
               if (!chat || !chat.nodes) return null
@@ -717,36 +965,19 @@
           }
 
           ctx.slots.inject('conversation.chat.user-actions', function () {
-            return ctx.slots.register({
-              name: 'conversation.chat.user-actions',
-              id: 'dsh-chat-branches.edit',
-              locale: NS,
-            }, UserEditActions)
+            return ctx.slots.register({ name: 'conversation.chat.user-actions', id: 'dsh-chat-branches.edit', locale: NS }, UserEditActions)
           })
           ctx.slots.inject('conversation.chat.assistant-actions', function () {
-            return ctx.slots.register({
-              name: 'conversation.chat.assistant-actions',
-              id: 'dsh-chat-branches.retry',
-              locale: NS,
-            }, AssistantActions)
+            return ctx.slots.register({ name: 'conversation.chat.assistant-actions', id: 'dsh-chat-branches.retry', locale: NS }, AssistantActions)
           })
           ctx.slots.inject('conversation.chat.turnTail', function () {
-            return ctx.slots.register({
-              name: 'conversation.chat.turnTail',
-              id: 'dsh-chat-branches.tail-fallback',
-              locale: NS,
-            }, TurnTailActions)
+            return ctx.slots.register({ name: 'conversation.chat.turnTail', id: 'dsh-chat-branches.tail-fallback', locale: NS }, TurnTailActions)
           })
-          // Edits and retries keep the preceding messages. The supported keyed-slot
-          // fallback hides DSH's inherited-history divider only for those answer-switch
-          // surfaces; every other forked conversation retains the built-in divider.
+          ctx.slots.inject('conversation.chat.commandview', function () {
+            return ctx.slots.register({ name: 'conversation.chat.commandview', key: 'chat-branches-rewrite' }, function () { return null })
+          })
           ctx.slots.inject('conversation.chat.node', function () {
-            return ctx.slots.register({
-              name: 'conversation.chat.node',
-              key: 'inherited-history',
-              priority: -10,
-              locale: 'chat',
-            }, InheritedHistoryNodeView)
+            return ctx.slots.register({ name: 'conversation.chat.node', key: 'inherited-history', priority: -10, locale: 'chat' }, InheritedHistoryNodeView)
           })
         },
       }
